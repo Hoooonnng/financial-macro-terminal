@@ -2339,7 +2339,7 @@ async function checkAndClaimMorningReport(todayStr) {
     console.warn(`🔐 [狀態持久化] 今日晨報已由其他容器（${c.instance}）佔位中，跳過。`);
     return false;
   }
-  // 【2026-11-16 P2】原子寫入：Gist API 無條件式更新（PATCH 不支援 If-Match/ETag 前置條件），
+  // 【2026-11-16 P2】原子寫入：Gist API 無條件式更新（官方「Update a gist」文件未列 If-Match/ETag 等前置條件，2026-11-16 查證），
   // 故採「讀-合併-整檔單次 PATCH-回讀驗證意圖-抖動重試」＋ 佔位後二次回讀（settle 後仍屬自己才發送）。
   // 殘餘競態：他容器的 PATCH 在伺服器端延遲生效超過 CLAIM_SETTLE_MS（>8s 寫入逾時）才落地，仍可能雙發；
   // 此時寧可罕見重複也不漏發（fail-open 取向不變）。
