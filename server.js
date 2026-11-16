@@ -10,7 +10,7 @@ const path = require('path');
 try { require('dotenv').config(); } catch (err) { /* 靜默容錯 */ }
 
 const app = express();
-const PORT = 3000;
+const PORT = process.env.PORT || 3000; // 【2026-11-16 P2】平台（Render）以 PORT 環境變數指定埠
 
 // 靜態檔案託管：將專案目錄下的所有檔案設為靜態資源
 // 【2026-10-17 安全修復】擋掉後端原始碼與敏感檔案，避免被當靜態資源公開下載
@@ -1284,8 +1284,15 @@ function markStale(ticker) {
 }
 
 // 背景輪詢定時任務 (集中式背景查詢，不依賴任何用戶的前端請求，每 60 秒統一撈取所有 active 股票數據)
+// 【2026-11-16 P2】watchlist 錯峰：每輪最多刷新 QUOTE_REFRESH_PER_ROUND 檔（最久沒嘗試者優先），其餘沿用舊值不標過期。
+// 單檔最壞 2 次呼叫（報價＋冷啟動財報）＋日 K 名額 3 → 22×2+3=47 < 守門 50；21 檔仍一輪刷完（行為不變），
+// 60 檔約 3 輪（≈3 分鐘）輪完，不再出現「前 25 檔吃光額度、後段永遠餓死」。
+const QUOTE_REFRESH_PER_ROUND = 22;
+const lastQuoteAttempt = {};
 async function pollWatchlistData() {
-  const tickersArray = Array.from(activeTickers);
+  const tickersArray = Array.from(activeTickers)
+    .sort((a, b) => (lastQuoteAttempt[a] || 0) - (lastQuoteAttempt[b] || 0))
+    .slice(0, QUOTE_REFRESH_PER_ROUND);
   // 【2026-10-17】額度守門：本輪開始前若 60 秒內已用 ≥50 次，整輪跳過等下一輪，避免 429
   if (finnhubCallsLastMin() >= FINNHUB_GUARD_THRESHOLD) {
     console.warn(`⚠️ [Finnhub] 額度水位過高（${finnhubCallsLastMin()}/60），本輪跳過。`);
@@ -1305,6 +1312,7 @@ async function pollWatchlistData() {
       continue;
     }
 
+    lastQuoteAttempt[ticker] = Date.now();
     try {
       const url = `https://finnhub.io/api/v1/quote?symbol=${ticker}&token=${finnhubToken}`;
       trackFinnhubCall(); // 【2026-10-17】計入額度水位
@@ -2255,6 +2263,9 @@ const STATE_ENABLED = !!(GIST_ID && GIST_TOKEN);
 const INSTANCE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 // 佔位有效期：涵蓋 1 次發送 + MAX_RETRIES × 5 分鐘重試（≈15 分）再加緩衝；超過視為前一個容器已死、可接手
 const CLAIM_TTL_MS = 25 * 60 * 1000;
+const CLAIM_SETTLE_MS = 9000;          // 佔位後二次回讀前的等待，須長於 8s 寫入逾時
+const STATE_WRITE_MAX_ATTEMPTS = 3;    // 讀-合併-寫最多重試次數
+const STATE_RETRY_JITTER_MS = 1500;    // 重試前隨機抖動上限
 
 function gistHeaders() {
   return {
@@ -2282,8 +2293,15 @@ async function readPersistedState() {
 async function writePersistedState(state) {
   if (!STATE_ENABLED) return false;
   try {
+    // 【2026-11-16 P2】絕不送空內容：Gist PATCH 空/null content 會刪檔。送前先驗證序列化結果可回解且含必要欄位。
+    const content = JSON.stringify(state, null, 2);
+    const check = content ? JSON.parse(content) : null;
+    if (!check || typeof check !== 'object' || typeof check.lastSuccessDate !== 'string') {
+      console.error('❌ [狀態持久化] 拒絕寫入：狀態內容不完整。');
+      return false;
+    }
     await axios.patch(`https://api.github.com/gists/${GIST_ID}`,
-      { files: { [STATE_FILE]: { content: JSON.stringify(state, null, 2) } } },
+      { files: { [STATE_FILE]: { content } } },
       { headers: gistHeaders(), timeout: 8000 });
     return true;
   } catch (err) {
@@ -2321,21 +2339,71 @@ async function checkAndClaimMorningReport(todayStr) {
     console.warn(`🔐 [狀態持久化] 今日晨報已由其他容器（${c.instance}）佔位中，跳過。`);
     return false;
   }
-  const ok = await writePersistedState({ lastSuccessDate: st.lastSuccessDate, claim: { date: todayStr, instance: INSTANCE_ID, at: Date.now() } });
-  if (!ok) return true; // 寫入失敗 fail-open
-  // Gist 無 CAS：寫完再讀一次確認佔位者是自己（防新舊容器並存時同時佔位）
-  const verify = await readPersistedState();
-  if (verify && verify.claim && verify.claim.instance !== INSTANCE_ID && verify.claim.date === todayStr) {
-    console.warn(`🔐 [狀態持久化] 佔位被其他容器（${verify.claim.instance}）搶先，跳過。`);
-    return false;
+  // 【2026-11-16 P2】原子寫入：Gist API 無條件式更新（PATCH 不支援 If-Match/ETag 前置條件），
+  // 故採「讀-合併-整檔單次 PATCH-回讀驗證意圖-抖動重試」＋ 佔位後二次回讀（settle 後仍屬自己才發送）。
+  // 殘餘競態：他容器的 PATCH 在伺服器端延遲生效超過 CLAIM_SETTLE_MS（>8s 寫入逾時）才落地，仍可能雙發；
+  // 此時寧可罕見重複也不漏發（fail-open 取向不變）。
+  let cur = st;
+  for (let attempt = 0; attempt < STATE_WRITE_MAX_ATTEMPTS; attempt++) {
+    const merged = { lastSuccessDate: maxDateStr(cur.lastSuccessDate, cronLastSuccessDate), claim: { date: todayStr, instance: INSTANCE_ID, at: Date.now() } };
+    const ok = await writePersistedState(merged);
+    if (!ok) return true; // 寫入失敗 fail-open
+    const verify = await readPersistedState();
+    if (!verify) return true; // 回讀失敗 fail-open
+    if (verify.lastSuccessDate === todayStr) { cronLastSuccessDate = todayStr; return false; }
+    if (isOtherLiveClaim(verify.claim, todayStr)) {
+      console.warn(`🔐 [狀態持久化] 佔位被其他容器（${verify.claim.instance}）搶先，跳過。`);
+      return false;
+    }
+    if (verify.claim && verify.claim.instance === INSTANCE_ID) {
+      // 第二次回讀：等過 settle 時間（長於寫入逾時），確認遲到的他方寫入沒有蓋掉自己
+      await new Promise(r => setTimeout(r, CLAIM_SETTLE_MS));
+      const again = await readPersistedState();
+      if (!again) return true;
+      if (again.lastSuccessDate === todayStr) { cronLastSuccessDate = todayStr; return false; }
+      if (isOtherLiveClaim(again.claim, todayStr)) {
+        console.warn(`🔐 [狀態持久化] settle 後佔位被其他容器（${again.claim.instance}）取得，跳過。`);
+        return false;
+      }
+      if (again.claim && again.claim.instance === INSTANCE_ID) return true;
+      cur = again;
+    } else {
+      cur = verify; // 佔位被清空/覆寫（非他人有效佔位）：以最新狀態重新合併
+    }
+    await new Promise(r => setTimeout(r, Math.floor(Math.random() * STATE_RETRY_JITTER_MS)));
+    const fresh = await readPersistedState();
+    if (!fresh) return true;
+    if (fresh.lastSuccessDate === todayStr) { cronLastSuccessDate = todayStr; return false; }
+    if (isOtherLiveClaim(fresh.claim, todayStr)) return false;
+    cur = fresh;
   }
+  console.warn('⚠️ [狀態持久化] 佔位多次驗證不一致，fail-open 照常發送。');
   return true;
+}
+
+function maxDateStr(a, b) { return (a || '') >= (b || '') ? (a || '') : (b || ''); } // YYYY-MM-DD 字典序即時間序
+function isOtherLiveClaim(c, todayStr) {
+  return !!(c && c.date === todayStr && c.instance !== INSTANCE_ID && Date.now() - c.at < CLAIM_TTL_MS);
 }
 
 // 成功後寫回；放棄時釋放佔位（保留 lastSuccessDate），讓手動重觸發可接手
 async function persistMorningReportResult(todayStr, success) {
   if (!STATE_ENABLED) return;
-  await writePersistedState({ lastSuccessDate: success ? todayStr : (cronLastSuccessDate || ''), claim: null });
+  // 【2026-11-16 P2】讀-合併-寫：lastSuccessDate 取 max（不倒退）；只清自己的佔位，不蓋掉他容器的有效佔位；回讀驗證意圖，不符則重試
+  const intended = success ? todayStr : (cronLastSuccessDate || '');
+  for (let attempt = 0; attempt < STATE_WRITE_MAX_ATTEMPTS; attempt++) {
+    const cur = await readPersistedState();
+    if (!cur) return; // 讀取失敗 fail-open（不盲寫）
+    const keepClaim = cur.claim && cur.claim.instance !== INSTANCE_ID ? cur.claim : null;
+    const merged = { lastSuccessDate: maxDateStr(cur.lastSuccessDate, intended), claim: keepClaim };
+    if (!(await writePersistedState(merged))) return;
+    const v = await readPersistedState();
+    if (!v) return;
+    const claimOk = !v.claim || v.claim.instance !== INSTANCE_ID;
+    if (v.lastSuccessDate >= merged.lastSuccessDate && claimOk) return;
+    await new Promise(r => setTimeout(r, Math.floor(Math.random() * STATE_RETRY_JITTER_MS)));
+  }
+  console.warn('⚠️ [狀態持久化] 結果寫回多次驗證不一致，放棄（記憶體鎖仍生效）。');
 }
 
 // 自癒重試參數
@@ -2373,77 +2441,6 @@ async function generateSmartReportText() {
   } else {
     console.log('📢 [晨報] 平日模式，產生 24h 滾動窗口晨報...');
     return await generateDailyReportText();
-  }
-}
-
-// ==========================================
-// 核心自癒執行器（Mutex 鎖 + 週末差別化 + 總監回報）
-// ==========================================
-async function runMorningReportWithRetry(retryCount = 0) {
-  const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' });
-
-  // 今日成功鎖：已成功發出則全面跳過
-  if (cronLastSuccessDate === todayStr) {
-    console.log(`🔒 [自癒系統] 今日晨報已成功發出（${todayStr}），跳過本次執行。`);
-    isReportingActive = false;
-    return;
-  }
-
-  try {
-    if (retryCount > 0) {
-      const retryMsg = `⚠️ [自癒系統點火] 晨報發送失敗，正在進行第 ${retryCount} 次非同步自動補發...`;
-      console.warn(retryMsg);
-    } else {
-      console.log(`⚙️ [晨報背景] 開始執行晨報數據抓取與 LINE 推播...`);
-    }
-
-    // 取得目標推播 ID
-    if (!lineClient) throw new Error('LINE client not initialized');
-    const targetId = process.env.LINE_USER_ID || process.env.LINE_GROUP_ID;
-    if (!targetId) throw new Error('No target LINE ID configured');
-
-    // 【優化二】根據台北星期幾選擇對應報告
-    const reportText = await generateSmartReportText();
-    await lineClient.pushMessage(targetId, { type: 'text', text: reportText });
-
-    // 成功：鎖定今日，釋放 Mutex，停止後續重試
-    cronLastSuccessDate = todayStr;
-    isReportingActive = false;
-    if (retryCount > 0) {
-      console.log(`✅ [自癒成功] 晨報已於延遲重試中順利補發完畢。`);
-      await notifyAdmin(`✅ [終端機自癒回報] 晨報已於第 ${retryCount} 次重試中成功補發！`);
-    } else {
-      console.log(`✅ [晨報背景] 推播完成。`);
-    }
-
-  } catch (err) {
-    console.error(`❌ [晨報背景] 第 ${retryCount} 次執行失敗: ${err.message}`);
-
-    if (retryCount < MAX_RETRIES) {
-      const nextRetry = retryCount + 1;
-      const delayMin = RETRY_DELAY_MS / 60000;
-      const warnMsg = `⏳ [自癒排程] 將於 ${delayMin} 分鐘後自動觸發第 ${nextRetry} 次補發...`;
-      console.warn(warnMsg);
-
-      // 【優化三】即時通報總監
-      await notifyAdmin(
-        `🚨 [終端機自癒回報] 晨報發生異常（${err.message}）。\n自癒系統已點火，將於 ${delayMin} 分鐘後進行第 ${nextRetry} 次自動重試。`
-      );
-
-      // 排程重試（isReportingActive 保持 true，防止外部再觸發）
-      setTimeout(() => runMorningReportWithRetry(nextRetry), RETRY_DELAY_MS);
-
-    } else {
-      // 已達重試上限，釋放鎖讓明天可以重新觸發
-      isReportingActive = false;
-      const giveUpMsg = `🚨 [自癒放棄] 已達最大重試上限（${MAX_RETRIES} 次），今日晨報補發終止。請至 Render 日誌手動排查。`;
-      console.error(giveUpMsg);
-
-      // 【優化三】通報總監最終放棄
-      await notifyAdmin(
-        `🚨 [終端機自癒放棄] 晨報歷經 ${MAX_RETRIES} 次自動重試仍失敗（最後錯誤：${err.message}）。\n今日自動補發已終止，請手動至 Render 日誌排查根本原因。`
-      );
-    }
   }
 }
 
