@@ -907,6 +907,10 @@ function getStrictImportance(title, indicator) {
     t.includes("inflation rate") ||
     t.includes("通膨率") ||
     ((t.includes("nonfarm") || t.includes("non-farm") || t.includes("non farm")) && !isPrivateNFP) ||
+    // 【2026-12-20】核心 PCE 月增/年增升三星：Fed 通膨目標變數，衝擊不輸 CPI；季增率（GDP 附帶）維持二星
+    ((t.includes("核心") || t.includes("core")) && t.includes("pce") &&
+      (t.includes("月增") || t.includes("年增") || t.includes("mom") || t.includes("yoy")) &&
+      !t.includes("季增") && !t.includes("qoq")) ||
     t.includes("unemployment");
     
   if (isHigh) return 3;
@@ -934,6 +938,13 @@ const FRONT_PAGE_2STAR_ALLOWLIST = [
   /褐皮書/,
   /flash.*pmi/i,
   /pmi.*flash/i,
+  // 【2026-12-20】PCE（非核心月/年增）、GDP、零售銷售、PPI 入白名單：晨報/前瞻/回顧以次高顯示，快報維持三星
+  /pce/i,
+  /gdp/i,
+  /retail\s*sales/i,
+  /零售銷售/,
+  /ppi/i,
+  /生產者物價/,
 ];
 
 function isFrontPageWorthy(e) {
@@ -2054,7 +2065,7 @@ async function generateWeeklyReviewText() {
   const events = await fetchEconomicEvents(`${weekAgoStr}T00:00:00+08:00`, `${taipeiTodayStr}T23:59:59+08:00`);
   const pastHighImpact = events
     .filter(e => !e.isMock) // 【2026-10-17】LINE 推播永不使用 mock 假資料
-    .filter(e => e.importance === 3 && e.actual && e.actual.toString().trim() !== '')
+    .filter(e => isFrontPageWorthy(e) && e.actual && e.actual.toString().trim() !== '') // 【2026-12-20】與晨報/前瞻對齊：三星＋白名單二星
     .sort((a, b) => `${a.date}T${a.time||'00:00'}`.localeCompare(`${b.date}T${b.time||'00:00'}`));
 
   let text = `📊 【週末市場週報回顧】\n`;
@@ -2065,7 +2076,8 @@ async function generateWeeklyReviewText() {
   } else {
     text += `本週重磅數據發布結果：\n\n`;
     pastHighImpact.forEach((e, idx) => {
-      text += `${idx + 1}. 【${e.title}】(${e.date})\n`;
+      const star2 = e.importance === 2 ? '🔸次高 ' : '';
+      text += `${idx + 1}. ${star2}【${e.title}】(${e.date})\n`;
       text += `   ✅ 實際值: ${e.actual}　預測: ${e.consensus || '無'}　前值: ${e.previous || '無'}\n\n`;
     });
   }
@@ -2182,12 +2194,13 @@ async function generateDailyReportText() {
   const yEvents = await fetchEconomicEvents(`${yesterdayStr}T00:00:00Z`, `${taipeiTodayStr}T00:00:00Z`);
   const yPublished = yEvents
     .filter(e => !e.isMock)
-    .filter(e => e.importance === 3 && e.actual && String(e.actual).trim() !== '')
+    .filter(e => isFrontPageWorthy(e) && e.actual && String(e.actual).trim() !== '') // 【2026-12-20】與晨報/前瞻對齊：三星＋白名單二星
     .sort((a, b) => `${a.date}T${a.time||'00:00'}`.localeCompare(`${b.date}T${b.time||'00:00'}`));
   if (yPublished.length > 0) {
     reportText += `\n\n📊 【昨日數據回顧】\n`;
     yPublished.forEach((e, idx) => {
-      reportText += `${idx + 1}. 【${e.title}】\n`;
+      const star2 = e.importance === 2 ? '🔸次高 ' : '';
+      reportText += `${idx + 1}. ${star2}【${e.title}】\n`;
       reportText += `   ✅ 實際: ${e.actual}　預測: ${e.consensus || '無'}　前值: ${e.previous || '無'}\n`;
     });
   }
