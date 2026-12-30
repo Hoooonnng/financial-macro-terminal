@@ -19,18 +19,18 @@ app.set('trust proxy', 1);
 // 【2026-12-30 安全修復】簡易 per-IP rate limit（記憶體版，無新依賴）：
 // 公開 GET 代理端點 120 次/分鐘/IP（前端輪詢 1 次/分鐘，餘裕充足）；
 // watchlist 寫入 20 次/分鐘/IP。超限回 429，不打上游 API、不耗配額。
-function makeRateLimiter(maxPerMinute) {
-  const hits = new Map(); // ip -> { count, resetAt }
+function makeRateLimiter(maxPerMinute, keyFn) {
+  const hits = new Map(); // key -> { count, resetAt }
   return (req, res, next) => {
     const now = Date.now();
     if (hits.size > 5000) {
-      for (const [ip, rec] of hits) if (rec.resetAt <= now) hits.delete(ip);
+      for (const [k, rec] of hits) if (rec.resetAt <= now) hits.delete(k);
     }
-    const ip = req.ip || 'unknown';
-    let rec = hits.get(ip);
+    const key = keyFn ? keyFn(req) : (req.ip || 'unknown');
+    let rec = hits.get(key);
     if (!rec || rec.resetAt <= now) {
       rec = { count: 0, resetAt: now + 60000 };
-      hits.set(ip, rec);
+      hits.set(key, rec);
     }
     rec.count += 1;
     if (rec.count > maxPerMinute) {
@@ -40,8 +40,9 @@ function makeRateLimiter(maxPerMinute) {
     next();
   };
 }
-const apiRateLimit = makeRateLimiter(120);
-const watchlistWriteRateLimit = makeRateLimiter(20);
+// per-IP 限流＋全域上限後盾（分散 IP 濫用也封頂；自用流量遠低於全域上限）
+const apiRateLimit = [makeRateLimiter(120), makeRateLimiter(600, () => 'global')];
+const watchlistWriteRateLimit = [makeRateLimiter(20), makeRateLimiter(60, () => 'global')];
 
 // 【2026-12-30 安全修復】ticker 格式校驗與總量上限：
 // 前端是公開頁面、帶不了 secret（放進 JS 等於公開），watchlist 寫入無法做真認證；
