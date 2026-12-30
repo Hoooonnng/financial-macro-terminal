@@ -5,6 +5,7 @@
 const express = require('express');
 const axios = require('axios');
 const path = require('path');
+const crypto = require('crypto');
 
 // 【2026-10-17】改用 dotenv 載入 .env（取代手寫解析器）；無 .env 時靜默跳過
 try { require('dotenv').config(); } catch (err) { /* 靜默容錯 */ }
@@ -12,16 +13,71 @@ try { require('dotenv').config(); } catch (err) { /* 靜默容錯 */ }
 const app = express();
 const PORT = process.env.PORT || 3000; // 【2026-11-16 P2】平台（Render）以 PORT 環境變數指定埠
 
-// 靜態檔案託管：將專案目錄下的所有檔案設為靜態資源
+// 【2026-12-30 安全修復】Render 在反向代理之後，信任一層代理讓 req.ip 為真實來源 IP（rate limit 用）
+app.set('trust proxy', 1);
+
+// 【2026-12-30 安全修復】簡易 per-IP rate limit（記憶體版，無新依賴）：
+// 公開 GET 代理端點 120 次/分鐘/IP（前端輪詢 1 次/分鐘，餘裕充足）；
+// watchlist 寫入 20 次/分鐘/IP。超限回 429，不打上游 API、不耗配額。
+function makeRateLimiter(maxPerMinute) {
+  const hits = new Map(); // ip -> { count, resetAt }
+  return (req, res, next) => {
+    const now = Date.now();
+    if (hits.size > 5000) {
+      for (const [ip, rec] of hits) if (rec.resetAt <= now) hits.delete(ip);
+    }
+    const ip = req.ip || 'unknown';
+    let rec = hits.get(ip);
+    if (!rec || rec.resetAt <= now) {
+      rec = { count: 0, resetAt: now + 60000 };
+      hits.set(ip, rec);
+    }
+    rec.count += 1;
+    if (rec.count > maxPerMinute) {
+      res.set('Retry-After', String(Math.ceil((rec.resetAt - now) / 1000)));
+      return res.status(429).json({ error: 'rate_limited' });
+    }
+    next();
+  };
+}
+const apiRateLimit = makeRateLimiter(120);
+const watchlistWriteRateLimit = makeRateLimiter(20);
+
+// 【2026-12-30 安全修復】ticker 格式校驗與總量上限：
+// 前端是公開頁面、帶不了 secret（放進 JS 等於公開），watchlist 寫入無法做真認證；
+// 改以「格式校驗＋長度上限＋activeTickers 總量封頂＋rate limit」把濫用危害封頂，
+// 背景輪詢本就有每輪 22 檔＋Finnhub 守門 50/分鐘，配額不會被打爆。
+const TICKER_RE = /^[A-Z][A-Z0-9.\-]{0,9}$/;
+const MAX_WATCHLIST = 40;
+const MAX_ACTIVE_TICKERS = 40;
+function sanitizeTickers(list) {
+  if (!Array.isArray(list) || list.length === 0 || list.length > MAX_WATCHLIST) return null;
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== 'string') return null;
+    const t = item.trim().toUpperCase();
+    if (!TICKER_RE.test(t)) return null;
+    if (!out.includes(t)) out.push(t);
+  }
+  return out.length > 0 ? out : null;
+}
+
+// 靜態檔案託管
 // 【2026-10-17 安全修復】擋掉後端原始碼與敏感檔案，避免被當靜態資源公開下載
-// （例如 /server.js 會直接回傳後端原始碼）
+// 【2026-12-30 安全修復】改白名單：只公開前端需要的 index.html / styles.css / src/**，
+// 其餘路徑（含 server.js、package.json、.env、編碼繞過的 ../）一律 404，不再整目錄公開。
 const blockedStaticPaths = new Set([
   '/server.js', '/test-api.js', '/push.bat',
   '/package.json', '/package-lock.json', '/.env'
 ]);
 app.use((req, res, next) => {
-  const p = req.path.toLowerCase();
-  if (blockedStaticPaths.has(p) || p.endsWith('.env') || p.includes('/.git/')) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  let p = req.path.toLowerCase();
+  try { p = decodeURIComponent(p); } catch (err) { return res.status(404).send('Not found'); }
+  const isApiOrWebhook = p.startsWith('/api/') || p === '/webhook';
+  if (isApiOrWebhook) return next();
+  const allowed = p === '/' || p === '/index.html' || p === '/styles.css' || p.startsWith('/src/');
+  if (!allowed || p.includes('..') || blockedStaticPaths.has(p) || p.endsWith('.env') || p.includes('/.git/')) {
     return res.status(404).send('Not found');
   }
   next();
@@ -1386,14 +1442,18 @@ setInterval(pollWatchlistData, 60000);
 // 如需「靈動」效果，應標示「延遲報價」而非偽造跳動。
 
 // API Endpoint - 取得美股行情自選看板 (多用戶隔離設計：前端一律只讀取集中快取，不觸發 any 即時 API 呼叫)
-app.get('/api/watchlist', (req, res) => {
-  const tickersStr = req.query.tickers || "";
-  const tickers = tickersStr.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
-  
+app.get('/api/watchlist', apiRateLimit, (req, res) => {
+  const tickersStr = typeof req.query.tickers === 'string' ? req.query.tickers.slice(0, 500) : "";
+  // 【2026-12-30 安全修復】格式校驗＋單次上限 40 檔，非法 ticker 直接忽略、不進輪詢清單
+  const tickers = tickersStr.split(',').map(s => s.trim().toUpperCase())
+    .filter(t => TICKER_RE.test(t)).slice(0, MAX_WATCHLIST);
+
   const responseData = {};
   for (const ticker of tickers) {
-    activeTickers.add(ticker);
-    if (!globalStockCache[ticker]) {
+    // 總量封頂：activeTickers 滿 40 檔後新 ticker 不再加入背景輪詢（防無界灌入耗配額）
+    const tracked = activeTickers.has(ticker) || activeTickers.size < MAX_ACTIVE_TICKERS;
+    if (tracked) activeTickers.add(ticker);
+    if (tracked && !globalStockCache[ticker]) {
       const prof = getFallbackProfile(ticker);
       globalStockCache[ticker] = {
         name: prof.name,
@@ -1406,29 +1466,39 @@ app.get('/api/watchlist', (req, res) => {
         technicalLevels: null
       };
     }
-    responseData[ticker] = globalStockCache[ticker];
+    // 未被追蹤的 ticker 回一次性 stale 佔位，不寫入全域快取（防快取無界膨脹）
+    responseData[ticker] = globalStockCache[ticker] || {
+      name: getFallbackProfile(ticker).name,
+      price: null, change: null, pct: null,
+      earningsDate: null, earningsHour: null,
+      stale: true, technicalLevels: null
+    };
   }
-  
+
   responseData.isSimulating = isSimulating;
   res.json(responseData);
 });
 
 // API Endpoint - 集中式股票數據快取回傳 (無條件直接回傳 globalStockCache)
-app.get('/api/stocks', (req, res) => {
+app.get('/api/stocks', apiRateLimit, (req, res) => {
   res.json(globalStockCache);
 });
 
 // API Endpoint - 接收前端同步的最新自選清單
-app.post('/api/watchlist', express.json(), (req, res) => {
-  const { watchlist } = req.body;
-  if (Array.isArray(watchlist)) {
-    global.dynamicWatchlist = watchlist;
-    // 將前端傳來的新股票加入背景輪詢清單中
-    watchlist.forEach(t => activeTickers.add(t.toUpperCase()));
-    res.json({ success: true, watchlist: global.dynamicWatchlist });
-  } else {
-    res.status(400).json({ success: false, message: 'Invalid watchlist format' });
+// 【2026-12-30 安全修復】前端為公開頁面帶不了 secret，改以校驗封頂：
+// 陣列長度 1–40、ticker 格式校驗、去重、body 16kb 上限、20 次/分鐘/IP rate limit、
+// activeTickers 總量封頂 40。非法輸入回 400，不覆寫既有清單。
+app.post('/api/watchlist', watchlistWriteRateLimit, express.json({ limit: '16kb' }), (req, res) => {
+  const watchlist = sanitizeTickers(req.body && req.body.watchlist);
+  if (!watchlist) {
+    return res.status(400).json({ success: false, message: 'Invalid watchlist format' });
   }
+  global.dynamicWatchlist = watchlist;
+  // 將前端傳來的新股票加入背景輪詢清單中（總量封頂，滿了不再新增）
+  watchlist.forEach(t => {
+    if (activeTickers.has(t) || activeTickers.size < MAX_ACTIVE_TICKERS) activeTickers.add(t);
+  });
+  res.json({ success: true, watchlist: global.dynamicWatchlist });
 });
 
 // ==========================================
@@ -1776,7 +1846,7 @@ async function fetchEconomicEvents(from, to, opts) {
 }
 
 // API Endpoint - 取得總經事件數據 (整合 1 小時 Stale-While-Revalidate 快取)
-app.get('/api/economic-calendar', async (req, res) => {
+app.get('/api/economic-calendar', apiRateLimit, async (req, res) => {
   let { from, to, year, month } = req.query;
 
   // 處理參數缺省：若未提供 from/to 則利用 year/month 計算
@@ -1812,7 +1882,7 @@ const fredCache = {};
 const FRED_CACHE_DURATION = 60 * 60 * 1000; // 1 hour
 
 // API Endpoint - 取得 FRED 歷史總經走勢數據 (SWR 快取)
-app.get('/api/historical-data', async (req, res) => {
+app.get('/api/historical-data', apiRateLimit, async (req, res) => {
   const series = (req.query.series || "CPI").toUpperCase();
   const seriesMap = {
     CPI: "CPIAUCSL",
@@ -1871,8 +1941,12 @@ app.get('/api/historical-data', async (req, res) => {
 });
 
 // API Endpoint - 取得 FRED 原始 Observations 數據 (SWR 快取)
-app.get('/api/fred/observations', async (req, res) => {
-  const seriesId = req.query.series_id || "CPIAUCSL";
+app.get('/api/fred/observations', apiRateLimit, async (req, res) => {
+  // 【2026-12-30 安全修復】series_id 格式校驗，防拼進 FRED URL 的參數注入
+  const seriesId = String(req.query.series_id || "CPIAUCSL").toUpperCase();
+  if (!/^[A-Z0-9_]{1,30}$/.test(seriesId)) {
+    return res.status(400).json({ error: "invalid series_id" });
+  }
   const fredApiKey = process.env.FRED_API_KEY || "";
   
   const fetcher = async () => {
@@ -2468,14 +2542,20 @@ async function generateSmartReportText() {
 //   ★ 效果：cron-job.org 收到 200 OK 後立刻計為成功，不再等待 TCP 關閉
 // ==========================================
 app.get('/api/cron/morning-report', (req, res) => {
-  // 【2026-10-17 安全修復】cron 觸發端點驗證：若有設定 CRON_SECRET，
-  // 則必須帶對 secret（?secret=xxx 或 X-Cron-Secret header），否則 403。
-  // 未設定 CRON_SECRET 時保持原行為（部署過渡期不斷線）。
-  // 設定完 Render 環境變數後，記得把 cron-job.org 的 URL 改成
-  // https://financial-macro-terminal.onrender.com/api/cron/morning-report?secret=你的密鑰
+  // 【2026-10-17 安全修復】cron 觸發端點驗證：必須帶對 secret
+  // （?secret=xxx 或 X-Cron-Secret header），否則 403。
+  // 【2026-12-30 安全修復】改 fail-closed：CRON_SECRET 未設定時直接拒絕，
+  // 不再 fail-open 讓任何人觸發晨報。（2026-12-30 已查證 Render 上 secret 有設、
+  // 錯誤 secret 回 403 且當日晨報正常推播，fail-closed 不會斷晨報。）
   const cronSecret = process.env.CRON_SECRET || '';
-  const providedSecret = req.query.secret || req.headers['x-cron-secret'] || '';
-  if (cronSecret && providedSecret !== cronSecret) {
+  const providedSecret = String(req.query.secret || req.headers['x-cron-secret'] || '');
+  if (!cronSecret) {
+    console.error(`🚫 [晨報端點] CRON_SECRET 未設定，fail-closed 拒絕觸發。`);
+    return res.status(500).send('CRON_SECRET not configured');
+  }
+  const secretBuf = Buffer.from(cronSecret);
+  const providedBuf = Buffer.from(providedSecret);
+  if (providedBuf.length !== secretBuf.length || !crypto.timingSafeEqual(providedBuf, secretBuf)) {
     console.warn(`🚫 [晨報端點] secret 驗證失敗，拒絕觸發。`);
     return res.status(403).send('Forbidden');
   }
