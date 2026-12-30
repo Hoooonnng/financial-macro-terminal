@@ -1012,6 +1012,75 @@ function isFrontPageWorthy(e) {
   return false;
 }
 
+// 【2026-12-30】同組摺疊：同日同時同家族的變體（如 PCE 6 項、PPI 6 項）摺成主行＋同組子行，
+// 核心 PCE 三星不變、單一事件格式不變；家族判定與 getStrictImportance 同風格（關鍵字）
+function eventFamily(e) {
+  const t = (e.title || "").toLowerCase();
+  if (t.includes("pce")) return "pce";
+  if (t.includes("gdp")) return "gdp";
+  if (t.includes("ppi") || t.includes("生產者物價")) return "ppi";
+  if (t.includes("零售銷售") || t.includes("retail sales")) return "retail";
+  if (t.includes("cpi") || t.includes("通膨率") || t.includes("consumer price")) return "cpi";
+  if (t.includes("非農") || t.includes("nonfarm") || t.includes("non-farm") || t.includes("失業率") || t.includes("unemployment")) return "employment";
+  if (t.includes("pmi")) return "pmi";
+  return null;
+}
+
+// 組內排序權重：月增先於年增先於季增、核心先於總體、非農先於失業率（數字小者優先當主行）
+function groupRank(e) {
+  const t = (e.title || "").toLowerCase();
+  let r = 0;
+  if (t.includes("季增") || t.includes("qoq")) r += 30;
+  else if (t.includes("年增") || t.includes("yoy")) r += 20;
+  else if (t.includes("月增") || t.includes("mom")) r += 10;
+  if (!(t.includes("核心") || t.includes("core"))) r += 5;
+  if (t.includes("非農") || t.includes("nonfarm") || t.includes("non-farm")) r -= 1;
+  // GDP 主行取成長率本體，不取物價指數/銷售等附帶項
+  if (t.includes("gdp") && !t.includes("物價") && !t.includes("銷售") && !t.includes("price") && !t.includes("sales")) r -= 2;
+  // 零售主行取總體月增率（市場頭條），無月增/年增標示的籠統標題靠後
+  if ((t.includes("零售銷售月增") || t.includes("retail sales mom")) && !t.includes("核心") && !t.includes("core")) r -= 8;
+  if ((t.includes("零售銷售") || t.includes("retail sales")) && !t.includes("月增") && !t.includes("年增") && !t.includes("mom") && !t.includes("yoy")) r += 8;
+  return r;
+}
+
+// 輸入已排序事件，輸出 [{ main, rest }]；主行取 importance 高、rank 低者，其餘依 rank 排子行；不丟棄任何事件
+function groupEvents(events) {
+  const groups = [];
+  const byKey = new Map();
+  for (const e of events) {
+    const fam = eventFamily(e);
+    const key = fam ? `${e.date}T${e.time || "00:00"}|${fam}` : null;
+    if (key && byKey.has(key)) {
+      byKey.get(key).members.push(e);
+    } else {
+      const g = { members: [e] };
+      groups.push(g);
+      if (key) byKey.set(key, g);
+    }
+  }
+  return groups.map(g => {
+    const sorted = [...g.members].sort((a, b) =>
+      (b.importance - a.importance) || (groupRank(a) - groupRank(b)));
+    return { main: sorted[0], rest: sorted.slice(1) };
+  });
+}
+
+// 子行標題縮寫（僅子行用，主行保留全名）：去冗字與括號
+function shortTitle(title) {
+  return (title || "")
+    .replace(/PCE\s*物價指數/g, "PCE")
+    .replace(/\s*[(（](月增率|年增率)[)）]/g, "$1");
+}
+
+// 同組子行（摺疊的「其餘」）：mode=forecast 顯示預測值，actual 顯示實際值；無同組回空字串
+function foldedSubLine(rest, mode) {
+  if (!rest.length) return "";
+  const parts = rest.map(e => mode === "actual"
+    ? `${shortTitle(e.title)} ${e.actual}`
+    : `${shortTitle(e.title)}（預測 ${e.consensus || "無"}）`);
+  return `   └ 同組 ${rest.length} 項：${parts.join("、")}\n`;
+}
+
 // ==========================================
 // 美股行情/財報背景靜默輪詢與本地快取系統
 // ==========================================
@@ -2150,10 +2219,12 @@ async function generateWeeklyReviewText() {
     text += `本週無已發布的高衝擊總經數據。`;
   } else {
     text += `本週重磅數據發布結果：\n\n`;
-    pastHighImpact.forEach((e, idx) => {
+    groupEvents(pastHighImpact).forEach(({ main: e, rest }, idx) => {
       const star2 = e.importance === 2 ? '🔸次高 ' : '';
       text += `${idx + 1}. ${star2}【${e.title}】(${e.date})\n`;
-      text += `   ✅ 實際值: ${e.actual}　預測: ${e.consensus || '無'}　前值: ${e.previous || '無'}\n\n`;
+      text += `   ✅ 實際值: ${e.actual}　預測: ${e.consensus || '無'}　前值: ${e.previous || '無'}\n`;
+      text += foldedSubLine(rest, 'actual');
+      text += `\n`;
     });
   }
   return text.trim();
@@ -2180,10 +2251,12 @@ async function generateWeeklyPreviewText() {
     text += `下週無高衝擊總經事件預排。`;
   } else {
     text += `⚡ 核心重磅事件超前部署：\n\n`;
-    upcoming.forEach((e, idx) => {
+    groupEvents(upcoming).forEach(({ main: e, rest }, idx) => {
       const star2 = e.importance === 2 ? '🔸次高 ' : '';
       text += `${idx + 1}. ${star2}【${e.title}】(${e.date} ${e.time})\n`;
-      text += `   📊 預測值: ${e.consensus || '無'}　📉 前值: ${e.previous || '無'}\n\n`;
+      text += `   📊 預測值: ${e.consensus || '無'}　📉 前值: ${e.previous || '無'}\n`;
+      text += foldedSubLine(rest, 'forecast');
+      text += `\n`;
     });
   }
   return text.trim();
@@ -2218,13 +2291,15 @@ async function generateDailyReportText() {
     reportText += `本交易窗口無重大高衝擊總經事件。`;
   } else {
     reportText += `⚡ 本窗口高衝擊核心要事預告：\n\n`;
-    highImpactEvents.forEach((e, idx) => {
+    groupEvents(highImpactEvents).forEach(({ main: e, rest }, idx) => {
       const crossDay = e.date !== taipeiTodayStr ? ` (${e.date})` : '';
       const star2 = e.importance === 2 ? '🔸次高 ' : '';
       reportText += `${idx + 1}. ${star2}【${e.title}】${crossDay}\n`;
       reportText += `   ⏱️ 台北時間: ${e.time}\n`;
       reportText += `   📊 預測值: ${e.consensus || '無'}\n`;
-      reportText += `   📉 前值: ${e.previous || '無'}\n\n`;
+      reportText += `   📉 前值: ${e.previous || '無'}\n`;
+      reportText += foldedSubLine(rest, 'forecast');
+      reportText += `\n`;
     });
   }
 
@@ -2273,10 +2348,11 @@ async function generateDailyReportText() {
     .sort((a, b) => `${a.date}T${a.time||'00:00'}`.localeCompare(`${b.date}T${b.time||'00:00'}`));
   if (yPublished.length > 0) {
     reportText += `\n\n📊 【昨日數據回顧】\n`;
-    yPublished.forEach((e, idx) => {
+    groupEvents(yPublished).forEach(({ main: e, rest }, idx) => {
       const star2 = e.importance === 2 ? '🔸次高 ' : '';
       reportText += `${idx + 1}. ${star2}【${e.title}】\n`;
       reportText += `   ✅ 實際: ${e.actual}　預測: ${e.consensus || '無'}　前值: ${e.previous || '無'}\n`;
+      reportText += foldedSubLine(rest, 'actual');
     });
   }
 
@@ -2294,11 +2370,12 @@ async function generateDailyReportText() {
     .sort((a, b) => `${a.date}T${a.time||'00:00'}`.localeCompare(`${b.date}T${b.time||'00:00'}`));
   if (tmrHigh.length > 0) {
     reportText += `\n\n🔮 【明日前瞻預告】\n`;
-    tmrHigh.forEach((e, idx) => {
+    groupEvents(tmrHigh).forEach(({ main: e, rest }, idx) => {
       const crossDay = e.date !== taipeiTomorrowStr ? ` (${e.date})` : '';
       const star2 = e.importance === 2 ? '🔸次高 ' : '';
       reportText += `${idx + 1}. ${star2}【${e.title}】${crossDay} ⏱️ ${e.time}\n`;
       reportText += `   📊 預測值: ${e.consensus || '無'}　📉 前值: ${e.previous || '無'}\n`;
+      reportText += foldedSubLine(rest, 'forecast');
     });
   }
 
@@ -2711,7 +2788,8 @@ async function checkLiveEventActuals() {
     const toStr   = `${taipeiDateStr}T23:59:59+08:00`;
     
     const processed = await fetchEconomicEvents(fromStr, toStr, { force: true }); // 【2026-11-07 Argon #6】快報繞過 1 小時快取，30 秒輪詢才是真的 30 秒
-    
+
+    const toFlash = []; // 【2026-12-30】同組摺疊：本輪新公布先收集，同組只發一則（主行＋同組子行），不延遲、不丟棄
     for (const event of processed) {
       if (event.importance === 3 && event.type === 'macro' && !event.isMock) { // 【2026-11-07 Argon #7】mock 事件永不推播
         const cacheKey = event.id;
@@ -2726,7 +2804,7 @@ async function checkLiveEventActuals() {
             const minsAgo = (Date.now() - eventTs) / 60000;
             const isTransition = cachedActual === "";
             if (isTransition || (minsAgo >= -5 && minsAgo <= 20)) {
-              await sendLiveDataFlash(event);
+              toFlash.push(event);
             }
           }
         } else {
@@ -2737,6 +2815,10 @@ async function checkLiveEventActuals() {
       }
     }
     
+    for (const g of groupEvents(toFlash)) {
+      await sendLiveDataFlash(g.main, g.rest);
+    }
+
     if (isFirstLiveLoad) {
       isFirstLiveLoad = false;
     }
@@ -2745,7 +2827,7 @@ async function checkLiveEventActuals() {
   }
 }
 
-async function sendLiveDataFlash(event) {
+async function sendLiveDataFlash(event, rest = []) {
   if (!lineClient) return;
   try {
     const targetId = process.env.LINE_USER_ID || process.env.LINE_GROUP_ID;
@@ -2798,8 +2880,11 @@ async function sendLiveDataFlash(event) {
     } else {
       text += `前值：${event.previous || '無'}\n`;
     }
+    if (rest.length) {
+      text += `同組：${rest.map(e => `${shortTitle(e.title)} ${e.actual}（預測 ${e.consensus || '無'}）`).join('、')}\n`;
+    }
     text += `===================`;
-    
+
     await lineClient.pushMessage(targetId, {
       type: 'text',
       text: text
